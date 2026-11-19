@@ -25052,6 +25052,17 @@ Change of this parameter will affect the layout of buttons in notification toast
       <key>Type</key>
       <string>Boolean</string>
       <key>Value</key>
+      <integer>0</integer>
+    </map>
+    <key>DAEExportLowerLODs</key>
+    <map>
+      <key>Comment</key>
+      <string>Save each lower LOD a mesh has of its own beside the Collada file, as _LOD2, _LOD1 and _LOD0</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
       <integer>1</integer>
     </map>
     <key>DAEExportTexturesFormat</key>

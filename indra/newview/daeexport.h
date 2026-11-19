@@ -28,9 +28,11 @@
 #include "llfloater.h"
 #include "lltextureentry.h"
 #include "lltexturecache.h"
+#include "llvolume.h"
 
 class LLViewerObject;
 class LLObjectSelection;
+class LLMeshSkinInfo;
 class  daeElement;
 
 class DAESaver
@@ -96,7 +98,24 @@ public:
     void add(const LLViewerObject* prim, const std::string name);
     bool saveDAE(std::string filename);
 
+    // <Lumen> Creator export. The volume saveDAE reads for an object: a mesh's LOD, which the
+    // floater loads and puts here before each save; an object not in the map is read from its
+    // own volume, the detail it is drawn at.
+    typedef std::map<const LLViewerObject*, LLVolume*> volume_map_t;
+    volume_map_t mVolumes;
+    // Set by saveDAE: objects written as rigged mesh (with weights and skeleton), and joints in
+    // the skeleton.
+    S32 mNumRigged = 0;
+    S32 mNumJoints = 0;
+    // </Lumen>
+
 private:
+    // <Lumen>
+    std::vector<std::string> mSkeletonRoots; // ids of the skeleton's root joints (normally mPelvis)
+    LLVolume* volumeOf(const LLViewerObject* obj) const;
+    const LLMeshSkinInfo* skinOf(const LLViewerObject* obj) const;
+    void addSkeleton(daeElement* scene, const std::vector<const LLMeshSkinInfo*>& skins);
+    // </Lumen>
     void transformTexCoord(S32 num_vert, LLVector2* coord, LLVector3* positions, LLVector3* normals, LLTextureEntry* te, LLVector3 scale);
     void addSource(daeElement* mesh, const char* src_id, std::string params, const std::vector<F32> &vals);
     void addPolygons(daeElement* mesh, const char* geomID, const char* materialID, LLViewerObject* obj, int_list_t* faces_to_include);
@@ -139,6 +158,28 @@ private:
     void updateTitleProgress();
     void updateUI();
     S32 getNumExportableTextures() const;
+
+    // <Lumen> Creator export: every mesh's LODs, asked for when the selection is read and
+    // held (referenced) until it changes or the floater closes. lod[n] is null when the mesh
+    // has no LOD n of its own.
+    struct MeshLODs
+    {
+        LLPointer<LLViewerObject> object;
+        LLUUID mesh_id;
+        bool rigged = false;
+        LLVolume* lod[4] = { nullptr, nullptr, nullptr, nullptr };
+    };
+    std::vector<MeshLODs> mMeshLODs;
+    LLTimer mLODTimer;
+    bool mLODsPending = false;
+    S32 mLODsReady = 0;
+    S32 mLODsWanted = 0;
+    void requestMeshLODs();
+    void releaseMeshLODs();
+    void checkMeshLODs();
+    static bool lodReady(const LLVolume* volume);
+    bool saveLOD(S32 lod, const std::string& filename);
+    // </Lumen>
 
     DAESaver mSaver;
     S32 mTotal;

@@ -60,6 +60,13 @@ bool FSExportPermsCheck::canExportNode(LLSelectNode* node, bool dae)
                     || creator == gAgentID);
             }
         }
+        // <Lumen> Creator export: also owned with full permissions (modify, copy and transfer).
+        if (exportable && (node->mPermissions->getMaskOwner() & PERM_ITEM_UNRESTRICTED) != PERM_ITEM_UNRESTRICTED)
+        {
+            LL_INFOS("export") << "Not full permission for the owner, so not exportable." << LL_ENDL;
+            exportable = false;
+        }
+        // </Lumen>
     }
 #ifdef OPENSIM
     else if (LLGridManager::getInstance()->isInOpenSim())

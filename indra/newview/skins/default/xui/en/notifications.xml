@@ -13974,7 +13974,7 @@ Export failed unexpectedly. Please see the log for details.
      name="ExportColladaSuccess"
      type="notify">
       <tag>Export</tag>
-		Successfully saved [OBJECT] to [FILENAME].
+		Successfully saved [OBJECT] to [FILENAME].[DETAILS]
     </notification>
 
     <notification

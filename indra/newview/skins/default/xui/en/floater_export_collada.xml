@@ -1,13 +1,13 @@
 <?xml version="1.0" encoding="utf-8" standalone="yes" ?>
 <floater
- height="282"
+ height="306"
  width="500"
  help_topic="collada_export"
  layout="topleft"
  legacy_header_height="18"
  name="floater_export_collada"
  min_width="250"
- min_height="268"
+ min_height="292"
  save_rect="true"
  title="Save as Collada...">
   <floater.string name="texture_progress">
@@ -16,11 +16,26 @@
   <floater.string name="floater_title">
 	Save [OBJECT] as Collada...
   </floater.string>
+  <floater.string name="lod_none">
+	Mesh detail: no meshes
+  </floater.string>
+  <floater.string name="lod_loading">
+	Loading mesh detail: [READY] of [WANTED]...
+  </floater.string>
+  <floater.string name="lod_partial">
+	Mesh detail: [READY] of [WANTED] arrived
+  </floater.string>
+  <floater.string name="lod_ready">
+	Mesh detail: ready
+  </floater.string>
+  <floater.string name="rigged_count">
+	Rigged meshes: [RIGGED] of [MESHES], with weights
+  </floater.string>
   <layout_stack
 	follows="all"
 	layout="topleft"
 	width="500"
-	height="262"
+	height="286"
 	left="0"
 	orientation="horizontal"
 	top="18"
@@ -31,7 +46,7 @@
 	 left="0"
 	 min_width="5"
 	 width="250"
-	 height="262"
+	 height="286"
 	 name="control_panel">
 	<text
 	 follows="left|top"
@@ -71,12 +86,30 @@
 		Exportable textures: [COUNT]/[TOTAL]
 	</text>
 	<text
+	 follows="left|top"
+	 height="15"
+	 layout="topleft"
+	 name="rigged_status"
+	 top_pad="2"
+	 width="235">
+		Rigged meshes:
+	</text>
+	<text
+	 follows="left|top"
+	 height="15"
+	 layout="topleft"
+	 name="lod_status"
+	 top_pad="2"
+	 width="235">
+		Mesh detail:
+	</text>
+	<text
 	 follows="left|bottom"
 	 height="15"
 	 layout="topleft"
 	 left="4"
 	 name="OptionsText"
-	 top_pad="38"
+	 top_pad="10"
 	 width="235">
 		Options:
 	</text>
@@ -129,6 +162,18 @@
 	 name="single_uv_map_check"
 	 top_pad="2"
 	 width="235" />
+	<check_box
+	 control_name="DAEExportLowerLODs"
+	 follows="left|bottom"
+	 height="16"
+	 label="Save lower LODs too"
+	 layout="topleft"
+	 name="lower_lods_check"
+	 top_pad="2"
+	 width="235">
+		<check_box.commit_callback
+		 function="ColladaExport.LowerLODs" />
+	</check_box>
 	<text
 	 follows="left|bottom"
 	 height="15"
@@ -171,7 +216,7 @@
 	 left="0"
 	 min_width="5"
 	 width="250"
-	 height="262"
+	 height="286"
 	 name="tex_layout_panel">
 	  <scroll_container
 	   opaque="false"

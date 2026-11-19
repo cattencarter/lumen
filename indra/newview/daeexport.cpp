@@ -37,6 +37,20 @@
 #include "dom/domEffect.h"
 #include "dom/domGeometry.h"
 #include "dom/domMatrix.h"
+// <Lumen> Creator export: skin controllers and the skeleton
+#include "dom/domFloat_array.h"
+#include "dom/domName_array.h"
+#include "dom/domSkin.h"
+#include "glm/mat3x3.hpp"
+#include "glm/mat4x4.hpp"
+#include "glm/gtc/type_ptr.hpp"
+#include "lljoint.h"
+#include "llmeshrepository.h"
+#include "llprimitive.h"
+#include "llvoavatarself.h"
+#include "llvolumemgr.h"
+#include "llvovolume.h"
+// </Lumen>
 
 // llimage includes
 #include "llimagej2c.h"
@@ -81,6 +95,86 @@ namespace DAEExportUtil
     };
 }
 
+// <Lumen> Creator export
+namespace
+{
+    // How long the floater waits for every mesh's LODs and skin before it saves what it has.
+    constexpr F32 LOD_TIMEOUT = 60.f;
+
+    // A Collada matrix is written row by row for column vectors; glm stores column by column.
+    template <typename LIST>
+    void appendMatrix(LIST& list, const glm::mat4& m)
+    {
+        for (int row = 0; row < 4; ++row)
+        {
+            for (int col = 0; col < 4; ++col)
+            {
+                list.append(m[col][row]);
+            }
+        }
+    }
+
+    // An LLMatrix4a (row vectors) read as glm (column vectors): the same sixteen floats.
+    glm::mat4 toGlm(const LLMatrix4a& m)
+    {
+        return glm::make_mat4(m.getF32ptr());
+    }
+
+    // A name fit for a Collada id or name: letters, digits, '_', '-' and '.', not starting
+    // with a digit, '-' or '.'.
+    std::string colladaName(const std::string& in, const std::string& fallback)
+    {
+        std::string out;
+        for (unsigned char c : in)
+        {
+            out += (isalnum(c) || c == '_' || c == '-' || c == '.') ? (char)c : '_';
+        }
+        if (out.empty())
+        {
+            return fallback;
+        }
+        if (!(isalpha((unsigned char)out[0]) || out[0] == '_'))
+        {
+            out = "_" + out;
+        }
+        return out;
+    }
+
+    // The skeleton's own name for a joint the mesh names, aliases followed.
+    std::string canonicalJoint(const std::string& name)
+    {
+        if (isAgentAvatarValid())
+        {
+            if (LLJoint* joint = gAgentAvatarp->getJoint(name))
+            {
+                return joint->getName();
+            }
+        }
+        return name;
+    }
+
+    // Faces to read: the volume's, never more than the object has texture entries for.
+    S32 faceCount(const LLVolume* volume, const LLViewerObject* obj)
+    {
+        return volume ? llmin(volume->getNumVolumeFaces(), (S32)obj->getNumTEs()) : 0;
+    }
+
+    // "body.dae" -> "body_LOD2.dae", as the uploader looks for them.
+    std::string lodFilename(const std::string& filename, S32 lod)
+    {
+        const std::string suffix = llformat("_LOD%d", lod);
+        const size_t len = filename.size();
+        std::string ext = len > 4 ? filename.substr(len - 4) : std::string();
+        LLStringUtil::toLower(ext);
+        if (ext == ".dae")
+        {
+            return filename.substr(0, len - 4) + suffix + filename.substr(len - 4);
+        }
+        return filename + suffix + ".dae";
+    }
+}
+// </Lumen>
+
 
 ColladaExportFloater::ColladaExportFloater(const LLSD& key)
 : LLFloater(key),
@@ -88,6 +182,14 @@ ColladaExportFloater::ColladaExportFloater(const LLSD& key)
   mDirty(true)
 {
     mCommitCallbackRegistrar.add("ColladaExport.TextureExport", boost::bind(&ColladaExportFloater::onTextureExportCheck, this));
+    // <Lumen> Creator export: the LODs to load change with the box
+    mCommitCallbackRegistrar.add("ColladaExport.LowerLODs", [this](LLUICtrl*, const LLSD&)
+    {
+        releaseMeshLODs();
+        requestMeshLODs();
+        updateUI();
+    });
+    // </Lumen>
 }
 
 //virtual
@@ -97,6 +199,7 @@ ColladaExportFloater::~ColladaExportFloater()
     {
         gIdleCallbacks.deleteFunction(CacheReadResponder::saveTexturesWorker, this);
     }
+    releaseMeshLODs(); // <Lumen/>
 }
 
 bool ColladaExportFloater::postBuild()
@@ -116,6 +219,12 @@ void ColladaExportFloater::draw()
         refresh();
         mDirty = false;
     }
+    // <Lumen> Creator export: watch the LODs arrive
+    if (mLODsPending)
+    {
+        checkMeshLODs();
+    }
+    // </Lumen>
     LLFloater::draw();
 }
 
@@ -165,7 +274,26 @@ void ColladaExportFloater::updateUI()
     title.setArg("[OBJECT]", mObjectName);
     setTitle(title);
     childSetEnabled("export_textures_check", mNumExportableTextures);
-    childSetEnabled("export_btn", mIncluded);
+
+    // <Lumen> Creator export: the meshes' detail, and which are rigged
+    S32 rigged = 0;
+    for (const MeshLODs& entry : mMeshLODs)
+    {
+        rigged += entry.rigged ? 1 : 0;
+    }
+    LLUIString status = getString(mMeshLODs.empty() ? "lod_none"
+                                  : mLODsPending ? "lod_loading"
+                                  : mLODsReady < mLODsWanted ? "lod_partial"
+                                  : "lod_ready");
+    status.setArg("[READY]", llformat("%d", mLODsReady));
+    status.setArg("[WANTED]", llformat("%d", mLODsWanted));
+    getChild<LLUICtrl>("lod_status")->setValue(status.getString());
+    LLUIString rigged_text = getString("rigged_count");
+    rigged_text.setArg("[RIGGED]", llformat("%d", rigged));
+    rigged_text.setArg("[MESHES]", llformat("%d", (S32)mMeshLODs.size()));
+    getChild<LLUICtrl>("rigged_status")->setValue(rigged_text.getString());
+    childSetEnabled("export_btn", mIncluded && !mLODsPending);
+    // </Lumen>
 }
 
 void ColladaExportFloater::onClickExport()
@@ -205,10 +333,53 @@ void ColladaExportFloater::onTextureExportCheck()
 
 void ColladaExportFloater::onTexturesSaved()
 {
-    bool success = mSaver.saveDAE(mFilename);
+    // <Lumen> Creator export: the highest LOD in the file chosen, each lower LOD the meshes
+    // have of their own beside it as _LOD2, _LOD1, _LOD0.
+    //bool success = mSaver.saveDAE(mFilename);
+    bool success = saveLOD(3, mFilename);
+    std::string details;
+    if (success && mSaver.mNumRigged > 0)
+    {
+        details += llformat(" %d rigged mesh%s saved with weights and a skeleton of %d joints.",
+                            mSaver.mNumRigged, mSaver.mNumRigged == 1 ? "" : "es", mSaver.mNumJoints);
+    }
+    if (success && gSavedSettings.getBOOL("DAEExportLowerLODs"))
+    {
+        std::string lods;
+        for (S32 lod = 2; lod >= 0; --lod)
+        {
+            const std::string name = lodFilename(mFilename, lod);
+            bool has_lod = false;
+            for (const MeshLODs& entry : mMeshLODs)
+            {
+                has_lod = has_lod || lodReady(entry.lod[lod]);
+            }
+            if (!has_lod)
+            {
+                continue;
+            }
+            if (saveLOD(lod, name))
+            {
+                lods += (lods.empty() ? " Also saved: " : ", ") + gDirUtilp->getBaseFileName(name);
+            }
+            else
+            {
+                LL_WARNS("export") << "Could not save LOD " << lod << " to " << name << LL_ENDL;
+                details += llformat(" LOD %d could not be saved.", lod);
+            }
+        }
+        details += lods.empty() ? std::string() : lods + ".";
+    }
+    if (success && mLODsReady < mLODsWanted)
+    {
+        details += " Some mesh detail had not arrived, so part of it is saved as it was shown.";
+    }
+    LL_INFOS("export") << "Saved " << mFilename << "." << details << LL_ENDL;
+    // </Lumen>
     LLSD args;
     args["OBJECT"] = mObjectName;
     args["FILENAME"] = mFilename;
+    args["DETAILS"] = details; // <Lumen/>
     if (success)
     {
         LL_INFOS() << "Collada DAE export successful" << LL_ENDL;
@@ -252,6 +423,7 @@ void ColladaExportFloater::addSelectedObjects()
             if (mSaver.mObjects.empty())
             {
                 //LLNotificationsUtil::add("ExportFailed");
+                releaseMeshLODs(); // <Lumen/> nothing of the last selection's
                 return;
             }
         }
@@ -263,7 +435,170 @@ void ColladaExportFloater::addSelectedObjects()
         mNumTextures = static_cast<S32>(mSaver.mTextures.size());
         mNumExportableTextures = getNumExportableTextures();
     }
+    requestMeshLODs(); // <Lumen/>
 }
+
+// <Lumen> Creator export
+
+//static
+bool ColladaExportFloater::lodReady(const LLVolume* volume)
+{
+    return volume && volume->isMeshAssetLoaded() && volume->getNumVolumeFaces() > 0;
+}
+
+void ColladaExportFloater::releaseMeshLODs()
+{
+    for (MeshLODs& entry : mMeshLODs)
+    {
+        for (LLVolume*& volume : entry.lod)
+        {
+            if (volume)
+            {
+                LLPrimitive::getVolumeManager()->unrefVolume(volume);
+                volume = nullptr;
+            }
+        }
+    }
+    mMeshLODs.clear();
+    mLODsPending = false;
+    mLODsReady = 0;
+    mLODsWanted = 0;
+}
+
+// Asks for every LOD each mesh in the selection has of its own (only the highest without
+// "lower LODs"), and its skin when it is rigged. Nothing new when the meshes are the ones
+// already asked for.
+void ColladaExportFloater::requestMeshLODs()
+{
+    std::vector<LLViewerObject*> meshes;
+    for (const auto& info : mSaver.mObjects)
+    {
+        LLViewerObject* obj = info.first;
+        if (obj && obj->getPCode() == LL_PCODE_VOLUME && obj->isMesh() && obj->getVolume())
+        {
+            meshes.push_back(obj);
+        }
+    }
+    bool same = meshes.size() == mMeshLODs.size();
+    for (size_t i = 0; same && i < meshes.size(); ++i)
+    {
+        same = mMeshLODs[i].object.get() == meshes[i];
+    }
+    if (same)
+    {
+        return;
+    }
+
+    releaseMeshLODs();
+    const bool lower = gSavedSettings.getBOOL("DAEExportLowerLODs");
+    for (LLViewerObject* obj : meshes)
+    {
+        LLVOVolume* vobj = static_cast<LLVOVolume*>(obj);
+        const LLVolumeParams params = vobj->getVolume()->getParams();
+        MeshLODs entry;
+        entry.object = obj;
+        entry.mesh_id = params.getSculptID();
+        entry.rigged = gMeshRepo.hasSkinInfo(entry.mesh_id);
+        for (S32 lod = lower ? 0 : 3; lod <= 3; ++lod)
+        {
+            // A LOD the mesh has none of its own is drawn with the nearest one it has.
+            if (lod < 3 && gMeshRepo.getActualMeshLOD(params, lod) != lod)
+            {
+                continue;
+            }
+            LLVolume* volume = LLPrimitive::getVolumeManager()->refVolume(params, lod);
+            entry.lod[lod] = volume;
+            if (volume && !lodReady(volume))
+            {
+                gMeshRepo.loadMesh(vobj, params, lod);
+            }
+        }
+        if (entry.rigged)
+        {
+            gMeshRepo.getSkinInfo(entry.mesh_id, vobj);
+        }
+        mMeshLODs.push_back(entry);
+    }
+    mLODTimer.start();
+    mLODTimer.setTimerExpirySec(LOD_TIMEOUT);
+    mLODsPending = !mMeshLODs.empty();
+    checkMeshLODs();
+}
+
+void ColladaExportFloater::checkMeshLODs()
+{
+    S32 ready = 0;
+    S32 wanted = 0;
+    for (const MeshLODs& entry : mMeshLODs)
+    {
+        for (const LLVolume* volume : entry.lod)
+        {
+            if (volume)
+            {
+                ++wanted;
+                ready += lodReady(volume) ? 1 : 0;
+            }
+        }
+        if (entry.rigged)
+        {
+            ++wanted;
+            ready += gMeshRepo.getSkinInfo(entry.mesh_id) ? 1 : 0;
+        }
+    }
+    const bool pending = ready < wanted && !mLODTimer.hasExpired();
+    if (pending != mLODsPending || ready != mLODsReady || wanted != mLODsWanted)
+    {
+        if (!pending && ready < wanted)
+        {
+            LL_WARNS("export") << "Mesh detail: " << ready << " of " << wanted << " arrived within "
+                               << LOD_TIMEOUT << " s" << LL_ENDL;
+        }
+        mLODsPending = pending;
+        mLODsReady = ready;
+        mLODsWanted = wanted;
+        updateUI();
+    }
+}
+
+// Saves the selection at one LOD: a mesh from that LOD's volume, everything else (and a mesh
+// whose LOD 3 did not arrive) as it is drawn. Below LOD 3, only meshes with that LOD of their
+// own. False when there was nothing to save or the file could not be written.
+bool ColladaExportFloater::saveLOD(S32 lod, const std::string& filename)
+{
+    const DAESaver::obj_info_t all = mSaver.mObjects;
+    DAESaver::obj_info_t objects;
+    mSaver.mVolumes.clear();
+    for (const auto& info : all)
+    {
+        LLVolume* volume = nullptr;
+        for (const MeshLODs& entry : mMeshLODs)
+        {
+            if (entry.object.get() == info.first)
+            {
+                volume = lodReady(entry.lod[lod]) ? entry.lod[lod] : nullptr;
+                break;
+            }
+        }
+        if (volume)
+        {
+            mSaver.mVolumes[info.first] = volume;
+        }
+        if (volume || lod == 3)
+        {
+            objects.push_back(info);
+        }
+    }
+    bool saved = false;
+    if (!objects.empty())
+    {
+        mSaver.mObjects = objects;
+        saved = mSaver.saveDAE(filename);
+        mSaver.mObjects = all;
+    }
+    mSaver.mVolumes.clear();
+    return saved;
+}
+// </Lumen>
 
 void ColladaExportFloater::updateSelection()
 {
@@ -510,6 +845,151 @@ void DAESaver::add(const LLViewerObject* prim, const std::string name)
     mObjects.push_back(std::pair<LLViewerObject*,std::string>((LLViewerObject*)prim, name));
 }
 
+// <Lumen> Creator export
+
+LLVolume* DAESaver::volumeOf(const LLViewerObject* obj) const
+{
+    volume_map_t::const_iterator it = mVolumes.find(obj);
+    return it != mVolumes.end() ? it->second : obj->getVolume();
+}
+
+// The skin of a rigged mesh, when it has arrived and is whole.
+const LLMeshSkinInfo* DAESaver::skinOf(const LLViewerObject* obj) const
+{
+    if (!obj || obj->getPCode() != LL_PCODE_VOLUME || !obj->isMesh())
+    {
+        return nullptr;
+    }
+    const LLMeshSkinInfo* skin = static_cast<const LLVOVolume*>(obj)->getSkinInfo();
+    if (!skin || skin->mJointNames.empty() || skin->mInvBindMatrix.size() < skin->mJointNames.size())
+    {
+        return nullptr;
+    }
+    return skin;
+}
+
+// Every joint the skins name, and the joints between them and the root, as nodes. A joint a
+// skin names stands where its inverse bind matrix puts it (the first skin naming it decides),
+// so the skeleton's rest pose is the pose the mesh was bound in; a joint in between stands at
+// its default place under its parent. Joints no skin needs are left out.
+void DAESaver::addSkeleton(daeElement* scene, const std::vector<const LLMeshSkinInfo*>& skins)
+{
+    mSkeletonRoots.clear();
+    mNumJoints = 0;
+    if (skins.empty())
+    {
+        return;
+    }
+
+    std::map<std::string, glm::mat4> bound;      // world matrix of each joint a skin names
+    std::map<std::string, std::string> parent_of; // "" for a root
+    std::vector<std::string> order;              // first seen first
+    for (const LLMeshSkinInfo* skin : skins)
+    {
+        for (size_t j = 0; j < skin->mJointNames.size(); ++j)
+        {
+            const std::string name = canonicalJoint(skin->mJointNames[j]);
+            if (bound.find(name) != bound.end())
+            {
+                continue;
+            }
+            bound[name] = glm::inverse(toGlm(skin->mInvBindMatrix[j]));
+
+            // How a joint position the mesh carries (uploaded with joint positions) compares:
+            // for the log only.
+            if (j < skin->mAlternateBindMatrix.size())
+            {
+                LL_INFOS("export") << "Joint " << name << " has a position override "
+                                   << LLVector3(skin->mAlternateBindMatrix[j].getTranslation()) << LL_ENDL;
+            }
+
+            // It and every joint above it that is not in yet
+            LLJoint* joint = isAgentAvatarValid() ? gAgentAvatarp->getJoint(name) : nullptr;
+            std::string current = name;
+            while (parent_of.find(current) == parent_of.end())
+            {
+                LLJoint* parent = joint ? joint->getParent() : nullptr;
+                const bool top = !parent || parent->getName() == "mRoot" || parent->getName() == "mScreen";
+                parent_of[current] = top ? std::string() : parent->getName();
+                order.push_back(current);
+                if (top)
+                {
+                    break;
+                }
+                joint = parent;
+                current = parent->getName();
+            }
+        }
+    }
+
+    // World matrices: bound joints from their skin, the rest from their parent and default place.
+    std::map<std::string, glm::mat4> world;
+    std::function<glm::mat4(const std::string&)> worldOf = [&](const std::string& name) -> glm::mat4
+    {
+        auto it = world.find(name);
+        if (it != world.end())
+        {
+            return it->second;
+        }
+        glm::mat4 m(1.f);
+        auto b = bound.find(name);
+        if (b != bound.end())
+        {
+            m = b->second;
+        }
+        else
+        {
+            const std::string& parent = parent_of[name];
+            LLJoint* joint = isAgentAvatarValid() ? gAgentAvatarp->getJoint(name) : nullptr;
+            const LLVector3 pos = joint ? joint->getDefaultPosition() : LLVector3::zero;
+            glm::mat4 local(1.f);
+            local[3] = glm::vec4(pos.mV[VX], pos.mV[VY], pos.mV[VZ], 1.f);
+            m = (parent.empty() ? glm::mat4(1.f) : worldOf(parent)) * local;
+        }
+        world[name] = m;
+        return m;
+    };
+
+    std::map<std::string, std::vector<std::string>> children;
+    for (const std::string& name : order)
+    {
+        const std::string& parent = parent_of[name];
+        if (parent.empty())
+        {
+            mSkeletonRoots.push_back(name);
+        }
+        else
+        {
+            children[parent].push_back(name);
+        }
+    }
+
+    std::function<void(daeElement*, const std::string&, const glm::mat4&)> writeJoint =
+        [&](daeElement* parent_element, const std::string& name, const glm::mat4& parent_world)
+    {
+        const glm::mat4 joint_world = worldOf(name);
+        daeElement* node = parent_element->add("node");
+        node->setAttribute("id", name.c_str());
+        node->setAttribute("name", name.c_str());
+        node->setAttribute("sid", name.c_str());
+        node->setAttribute("type", "JOINT");
+        domMatrix* matrix = daeSafeCast<domMatrix>(node->add("matrix"));
+        matrix->setAttribute("sid", "transform");
+        appendMatrix(matrix->getValue(), glm::inverse(parent_world) * joint_world);
+        ++mNumJoints;
+        for (const std::string& child : children[name])
+        {
+            writeJoint(node, child, joint_world);
+        }
+    };
+    for (const std::string& root_joint : mSkeletonRoots)
+    {
+        writeJoint(scene, root_joint, glm::mat4(1.f));
+    }
+    LL_INFOS("export") << "Skeleton: " << mNumJoints << " joints, " << bound.size() << " of them weighted" << LL_ENDL;
+}
+// </Lumen>
+
 void DAESaver::updateTextureInfo()
 {
     mTextures.clear();
@@ -518,7 +998,7 @@ void DAESaver::updateTextureInfo()
     for (obj_info_t::iterator obj_iter = mObjects.begin(); obj_iter != mObjects.end(); ++obj_iter)
     {
         LLViewerObject* obj = obj_iter->first;
-        S32 num_faces = obj->getVolume()->getNumVolumeFaces();
+        S32 num_faces = faceCount(volumeOf(obj), obj); // <Lumen/>
         for (S32 face_num = 0; face_num < num_faces; ++face_num)
         {
             LLTextureEntry* te = obj->getTE(face_num);
@@ -641,11 +1121,11 @@ void DAESaver::addPolygons(daeElement* mesh, const char* geomID, const char* mat
     domPolylist::domVcount *vcount = daeSafeCast<domPolylist::domVcount>(polylist->add("vcount"));
     S32 index_offset = 0;
     S32 num_tris = 0;
-    for (S32 face_num = 0; face_num < obj->getVolume()->getNumVolumeFaces(); face_num++)
+    for (S32 face_num = 0, num_faces = faceCount(volumeOf(obj), obj); face_num < num_faces; face_num++) // <Lumen/>
     {
         if (skipFace(obj->getTE(face_num))) continue;
 
-        const LLVolumeFace* face = (LLVolumeFace*)&obj->getVolume()->getVolumeFace(face_num);
+        const LLVolumeFace* face = (LLVolumeFace*)&volumeOf(obj)->getVolumeFace(face_num); // <Lumen/>
 
         if (faces_to_include == NULL || (std::find(faces_to_include->begin(), faces_to_include->end(), face_num) != faces_to_include->end()))
         {
@@ -761,6 +1241,22 @@ bool DAESaver::saveDAE(std::string filename)
     daeElement* geomLib = root->add("library_geometries");
     daeElement* effects = root->add("library_effects");
     daeElement* materials = root->add("library_materials");
+    // <Lumen> Creator export: rigged meshes get their weights in a skin controller, and one
+    // skeleton in the scene holds every joint they use. The controllers come before the
+    // scene: Blender's importer reads the file in order, and a scene naming a controller it
+    // has not met yet leaves the mesh unbound ("Cannot find skin by controller data UID").
+    mNumRigged = 0;
+    mNumJoints = 0;
+    std::vector<const LLMeshSkinInfo*> skins;
+    for (const auto& info : mObjects)
+    {
+        if (const LLMeshSkinInfo* skin = skinOf(info.first))
+        {
+            skins.push_back(skin);
+        }
+    }
+    daeElement* controllers = skins.empty() ? nullptr : root->add("library_controllers");
+    // </Lumen>
     daeElement* scene = root->add("library_visual_scenes visual_scene");
     scene->setAttribute("id", "Scene");
     scene->setAttribute("name", "Scene");
@@ -772,6 +1268,8 @@ bool DAESaver::saveDAE(std::string filename)
 
     S32 prim_nr = 0;
 
+    addSkeleton(scene, skins); // <Lumen/>
+
     for (obj_info_t::iterator obj_iter = mObjects.begin(); obj_iter != mObjects.end(); ++obj_iter)
     {
         LLViewerObject* obj = obj_iter->first;
@@ -780,9 +1278,13 @@ bool DAESaver::saveDAE(std::string filename)
         if (name.empty()) name = llformat("prim%d", prim_nr++);
 
         const char* geomID = name.c_str();
+        // <Lumen> The object's own name on its node and geometry, for whoever opens the file
+        const std::string displayName = colladaName(obj_iter->second, name);
+        // </Lumen>
 
         daeElement* geom = geomLib->add("geometry");
         geom->setAttribute("id", llformat("%s-%s", geomID, "mesh").c_str());
+        geom->setAttribute("name", displayName.c_str()); // <Lumen/>
         daeElement* mesh = geom->add("mesh");
 
         std::vector<F32> position_data;
@@ -791,12 +1293,28 @@ bool DAESaver::saveDAE(std::string filename)
         bool applyTexCoord = gSavedSettings.getBOOL("DAEExportTextureParams");
         bool consolidateUVMap = gSavedSettings.getBOOL("DAEExportSingleUVMap");
 
-        S32 num_faces = obj->getVolume()->getNumVolumeFaces();
+        // <Lumen> Rigged: the positions and normals in the skeleton's space (the bind shape
+        // matrix, which also undoes the upload's normalising, baked in, as the viewer skins),
+        // and per vertex its joints and weights.
+        const LLMeshSkinInfo* skin = skinOf(obj);
+        glm::mat4 bind_shape(1.f);
+        glm::mat3 normal_matrix(1.f);
+        const S32 joint_count = skin ? (S32)skin->mJointNames.size() : 0;
+        std::vector<S32> weight_counts;               // per vertex: how many joints
+        std::vector<std::pair<S32, F32>> influences;  // per vertex, in order: joint, weight
+        if (skin)
+        {
+            bind_shape = toGlm(skin->mBindShapeMatrix);
+            normal_matrix = glm::transpose(glm::inverse(glm::mat3(bind_shape)));
+        }
+        // </Lumen>
+
+        S32 num_faces = faceCount(volumeOf(obj), obj); // <Lumen/>
         for (S32 face_num = 0; face_num < num_faces; face_num++)
         {
             if (skipFace(obj->getTE(face_num))) continue;
 
-            const LLVolumeFace* face = (LLVolumeFace*)&obj->getVolume()->getVolumeFace(face_num);
+            const LLVolumeFace* face = (LLVolumeFace*)&volumeOf(obj)->getVolumeFace(face_num); // <Lumen/>
 
             v4adapt verts(face->mPositions);
             v4adapt norms(face->mNormals);
@@ -821,12 +1339,56 @@ bool DAESaver::saveDAE(std::string filename)
 
             for (S32 i=0; i < face->mNumVertices; i++)
             {
-                const LLVector3 v = verts[i];
+                // <Lumen>
+                //const LLVector3 v = verts[i];
+                LLVector3 v = verts[i];
+                LLVector3 n = norms[i];
+                if (skin)
+                {
+                    const glm::vec4 p = bind_shape * glm::vec4(v.mV[VX], v.mV[VY], v.mV[VZ], 1.f);
+                    v.set(p.x, p.y, p.z);
+                    glm::vec3 nn = normal_matrix * glm::vec3(n.mV[VX], n.mV[VY], n.mV[VZ]);
+                    const F32 len = glm::length(nn);
+                    nn = len > 0.f ? nn / len : nn;
+                    n.set(nn.x, nn.y, nn.z);
+
+                    // As LLVolume packs them: the joint in the integer part, the weight in the
+                    // fraction; an empty slot is 0. No weight at all means the first joint.
+                    S32 count = 0;
+                    F32 sum = 0.f;
+                    std::pair<S32, F32> slot[4];
+                    if (face->mWeights && joint_count > 0)
+                    {
+                        const F32* w = face->mWeights[i].getF32ptr();
+                        for (S32 k = 0; k < 4; ++k)
+                        {
+                            const F32 value = llmax(w[k], 0.f);
+                            const S32 joint = (S32)floorf(value);
+                            const F32 weight = value - (F32)joint;
+                            if (weight > 0.f && joint < joint_count)
+                            {
+                                slot[count++] = { joint, weight };
+                                sum += weight;
+                            }
+                        }
+                    }
+                    if (count == 0)
+                    {
+                        slot[count++] = { 0, 1.f };
+                        sum = 1.f;
+                    }
+                    weight_counts.push_back(count);
+                    for (S32 k = 0; k < count; ++k)
+                    {
+                        influences.emplace_back(slot[k].first, slot[k].second / sum);
+                    }
+                }
+                // </Lumen>
                 position_data.push_back(v.mV[VX]);
                 position_data.push_back(v.mV[VY]);
                 position_data.push_back(v.mV[VZ]);
 
-                const LLVector3 n = norms[i];
+                //const LLVector3 n = norms[i]; // <Lumen/>
                 normal_data.push_back(n.mV[VX]);
                 normal_data.push_back(n.mV[VY]);
                 normal_data.push_back(n.mV[VZ]);
@@ -894,10 +1456,19 @@ bool DAESaver::saveDAE(std::string filename)
         daeElement* node = scene->add("node");
         node->setAttribute("type", "NODE");
         node->setAttribute("id", geomID);
-        node->setAttribute("name", geomID);
+        //node->setAttribute("name", geomID);
+        node->setAttribute("name", displayName.c_str()); // <Lumen/>
 
         // Set tranform matrix (node position, rotation and scale)
         domMatrix* matrix = (domMatrix*)node->add("matrix");
+        // <Lumen> A rigged mesh is already where the skeleton puts it.
+        if (skin)
+        {
+            appendMatrix(matrix->getValue(), glm::mat4(1.f));
+        }
+        else
+        {
+        // </Lumen>
         LLXform srt;
         srt.setScale(obj->getScale());
         srt.setPosition(obj->getRenderPosition() + mOffset);
@@ -907,9 +1478,146 @@ bool DAESaver::saveDAE(std::string filename)
         for (int i=0; i<4; i++)
             for (int j=0; j<4; j++)
                 (matrix->getValue()).append(m4.mMatrix[j][i]);
+        } // <Lumen/>
 
         // Geometry of the node
-        daeElement* nodeGeometry = node->add("instance_geometry");
+        // <Lumen> A rigged mesh through its skin controller, bound to the skeleton
+        //daeElement* nodeGeometry = node->add("instance_geometry");
+        daeElement* nodeGeometry = nullptr;
+        if (skin && controllers)
+        {
+            const std::string ctrlID = name + "-skin";
+            const std::string jointsID = ctrlID + "-joints";
+            const std::string posesID = ctrlID + "-bind_poses";
+            const std::string weightsID = ctrlID + "-weights";
+
+            daeElement* controller = controllers->add("controller");
+            controller->setAttribute("id", ctrlID.c_str());
+            controller->setAttribute("name", (displayName + "-skin").c_str());
+            domSkin* skinElement = daeSafeCast<domSkin>(controller->add("skin"));
+            skinElement->setAttribute("source", llformat("#%s-mesh", geomID).c_str());
+            // The bind shape matrix is in the positions already.
+            daeElement* bind_shape_matrix = skinElement->add("bind_shape_matrix");
+            appendMatrix(daeSafeCast<domSkin::domBind_shape_matrix>(bind_shape_matrix)->getValue(), glm::mat4(1.f));
+
+            // Joints, by the skeleton's names
+            {
+                daeElement* source = skinElement->add("source");
+                source->setAttribute("id", jointsID.c_str());
+                domName_array* names = daeSafeCast<domName_array>(source->add("Name_array"));
+                names->setAttribute("id", (jointsID + "-array").c_str());
+                names->setAttribute("count", llformat("%d", joint_count).c_str());
+                for (S32 j = 0; j < joint_count; ++j)
+                {
+                    // The array holds bare char pointers: the name goes through the DOM's
+                    // string table, which keeps it, never a temporary's buffer.
+                    const daeStringRef joint_name(canonicalJoint(skin->mJointNames[j]).c_str());
+                    names->getValue().append((daeString)joint_name);
+                }
+                domAccessor* acc = daeSafeCast<domAccessor>(source->add("technique_common accessor"));
+                acc->setSource(("#" + jointsID + "-array").c_str());
+                acc->setCount(joint_count);
+                acc->setStride(1);
+                daeElement* param = acc->add("param");
+                param->setAttribute("name", "JOINT");
+                param->setAttribute("type", "name");
+            }
+            // Inverse bind matrices, as uploaded
+            {
+                std::vector<F32> poses;
+                for (S32 j = 0; j < joint_count; ++j)
+                {
+                    const glm::mat4 m = toGlm(skin->mInvBindMatrix[j]);
+                    for (int row = 0; row < 4; ++row)
+                    {
+                        for (int col = 0; col < 4; ++col)
+                        {
+                            poses.push_back(m[col][row]);
+                        }
+                    }
+                }
+                daeElement* source = skinElement->add("source");
+                source->setAttribute("id", posesID.c_str());
+                daeElement* array = source->add("float_array");
+                array->setAttribute("id", (posesID + "-array").c_str());
+                array->setAttribute("count", llformat("%d", (S32)poses.size()).c_str());
+                for (F32 f : poses)
+                {
+                    ((domFloat_array*)array)->getValue().append(f);
+                }
+                domAccessor* acc = daeSafeCast<domAccessor>(source->add("technique_common accessor"));
+                acc->setSource(("#" + posesID + "-array").c_str());
+                acc->setCount(joint_count);
+                acc->setStride(16);
+                daeElement* param = acc->add("param");
+                param->setAttribute("name", "TRANSFORM");
+                param->setAttribute("type", "float4x4");
+            }
+            // Weights, one per influence
+            {
+                daeElement* source = skinElement->add("source");
+                source->setAttribute("id", weightsID.c_str());
+                daeElement* array = source->add("float_array");
+                array->setAttribute("id", (weightsID + "-array").c_str());
+                array->setAttribute("count", llformat("%d", (S32)influences.size()).c_str());
+                for (const auto& influence : influences)
+                {
+                    ((domFloat_array*)array)->getValue().append(influence.second);
+                }
+                domAccessor* acc = daeSafeCast<domAccessor>(source->add("technique_common accessor"));
+                acc->setSource(("#" + weightsID + "-array").c_str());
+                acc->setCount(influences.size());
+                acc->setStride(1);
+                daeElement* param = acc->add("param");
+                param->setAttribute("name", "WEIGHT");
+                param->setAttribute("type", "float");
+            }
+            {
+                daeElement* joints = skinElement->add("joints");
+                daeElement* input = joints->add("input");
+                input->setAttribute("semantic", "JOINT");
+                input->setAttribute("source", ("#" + jointsID).c_str());
+                input = joints->add("input");
+                input->setAttribute("semantic", "INV_BIND_MATRIX");
+                input->setAttribute("source", ("#" + posesID).c_str());
+            }
+            {
+                domSkin::domVertex_weights* vertex_weights = daeSafeCast<domSkin::domVertex_weights>(skinElement->add("vertex_weights"));
+                vertex_weights->setAttribute("count", llformat("%d", (S32)weight_counts.size()).c_str());
+                daeElement* input = vertex_weights->add("input");
+                input->setAttribute("semantic", "JOINT");
+                input->setAttribute("source", ("#" + jointsID).c_str());
+                input->setAttribute("offset", "0");
+                input = vertex_weights->add("input");
+                input->setAttribute("semantic", "WEIGHT");
+                input->setAttribute("source", ("#" + weightsID).c_str());
+                input->setAttribute("offset", "1");
+                domSkin::domVertex_weights::domVcount* vcount = daeSafeCast<domSkin::domVertex_weights::domVcount>(vertex_weights->add("vcount"));
+                for (S32 count : weight_counts)
+                {
+                    vcount->getValue().append(count);
+                }
+                domSkin::domVertex_weights::domV* v = daeSafeCast<domSkin::domVertex_weights::domV>(vertex_weights->add("v"));
+                for (size_t k = 0; k < influences.size(); ++k)
+                {
+                    v->getValue().append(influences[k].first);
+                    v->getValue().append((domInt)k);
+                }
+            }
+
+            nodeGeometry = node->add("instance_controller");
+            nodeGeometry->setAttribute("url", ("#" + ctrlID).c_str());
+            for (const std::string& root_joint : mSkeletonRoots)
+            {
+                nodeGeometry->add("skeleton")->setCharData("#" + root_joint);
+            }
+            ++mNumRigged;
+        }
+        else
+        {
+            nodeGeometry = node->add("instance_geometry");
+        }
+        // </Lumen>
 
         // Bind materials
         daeElement* tq = nodeGeometry->add("bind_material technique_common");
@@ -921,6 +1629,7 @@ bool DAESaver::saveDAE(std::string filename)
             instanceMaterial->setAttribute("target", ("#" + matName + "-material").c_str());
         }
 
+        if (!skin || !controllers) // <Lumen/> a controller's url is set above
         nodeGeometry->setAttribute("url", llformat("#%s-%s", geomID, "mesh").c_str());
 
     }
@@ -971,7 +1680,7 @@ DAESaver::MaterialInfo DAESaver::getMaterial(LLTextureEntry* te)
 
 void DAESaver::getMaterials(LLViewerObject* obj, material_list_t* ret)
 {
-    S32 num_faces = obj->getVolume()->getNumVolumeFaces();
+    S32 num_faces = faceCount(volumeOf(obj), obj); // <Lumen/>
     for (S32 face_num = 0; face_num < num_faces; ++face_num)
     {
         LLTextureEntry* te = obj->getTE(face_num);
@@ -989,7 +1698,7 @@ void DAESaver::getMaterials(LLViewerObject* obj, material_list_t* ret)
 
 void DAESaver::getFacesWithMaterial(LLViewerObject* obj, MaterialInfo& mat, int_list_t* ret)
 {
-    S32 num_faces = obj->getVolume()->getNumVolumeFaces();
+    S32 num_faces = faceCount(volumeOf(obj), obj); // <Lumen/>
     for (S32 face_num = 0; face_num < num_faces; ++face_num)
     {
         if (mat == getMaterial(obj->getTE(face_num)))
