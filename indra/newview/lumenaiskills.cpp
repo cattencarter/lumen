@@ -2963,11 +2963,16 @@ namespace
             if (!n || n->getDate().secondsSinceEpoch() < sent_utc - 1.0) continue;
             const std::string text = (*it)["text"].asString();
             const std::string t = lower(text);
+            // "Failed to place object at specified location" names neither a rez
+            // nor a can't, and passed for no refusal at all (Whisper's second
+            // herb, 2026-11-26).
             const bool about = t.find("rez") != std::string::npos || t.find("create object") != std::string::npos
-                               || t.find("parcel is too full") != std::string::npos;
+                               || t.find("parcel is too full") != std::string::npos
+                               || t.find("place object") != std::string::npos;
             const bool refused = t.find("can't") != std::string::npos || t.find("cannot") != std::string::npos
                                  || t.find("can not") != std::string::npos || t.find("unable") != std::string::npos
-                                 || t.find("not allow") != std::string::npos || t.find("too full") != std::string::npos;
+                                 || t.find("not allow") != std::string::npos || t.find("too full") != std::string::npos
+                                 || t.find("failed") != std::string::npos;
             if (about && refused) return utf8str_truncate(trim(text), 200);
         }
         return std::string();
@@ -3432,6 +3437,27 @@ namespace
     std::string stepRequestId(const LumenAISkills::Run& run, S32 index, const char* what)
     {
         return llformat("skill:%s:%.0f:%d:%s", run.skill.tool.c_str(), run.started * 1000.0, index, what);
+    }
+
+    /**
+     * The item a refused rez handed back, once it is in the inventory again: by
+     * its own id (a copyable one never left), or something of its name that
+     * arrived since `since`. Null when it has not come back in a while, or the
+     * run was stopped (then `error` says so).
+     */
+    LLUUID itemBack(LumenAISkills::Run& run, const LLUUID& id, const std::string& name, F64 since,
+                    std::string& error)
+    {
+        const F64 until = LLTimer::getTotalSeconds() + 15.0 * lagFactor();
+        while (true)
+        {
+            if (id.notNull() && gInventory.getItem(id)) return id;
+            if (!name.empty())
+                for (const auto& a : run.arrived)
+                    if (a.at >= since && a.name == name && gInventory.getItem(a.id)) return a.id;
+            if (LLTimer::getTotalSeconds() > until) return LLUUID::null;
+            if (!run.pause(0.5)) { error = "stopped"; return LLUUID::null; }
+        }
     }
 
     /**
@@ -4495,49 +4521,90 @@ namespace
                 }
             }
             const std::set<LLUUID> before = rootsNow();
-            const std::set<LLUUID> notes_before = dialoguesNow();
-            const F64 sent = LLTimer::getTotalSeconds();
-            const F64 sent_utc = LLDate::now().secondsSinceEpoch();   // a notice's own clock
-            callTool("build", args, stepRequestId(run, index, "rez"), error);
-            if (!error.empty()) return false;
-            F64 next_look = sent + 1.0;
 
             // What came of it: a new object of the user's own, of that name.
             std::string name = item_name;
             if (name.empty())
                 if (LLViewerInventoryItem* inv = gInventory.getItem(LLUUID(item_id))) name = inv->getName();
-            const F64 until = sent + waitFor(step, 20.0);
-            while (LLTimer::getTotalSeconds() < until)
+
+            // Once more, a little further round, when Second Life says it could
+            // not PLACE it -- and only then: the land refusing, or being full,
+            // is the same a metre away. Whisper's second herb went beside
+            // Mixherbs onto the very spot the first one stood on, and the region
+            // answered "Failed to place object at specified location" (her
+            // viewer, 2026-11-26). A refused rez hands a no-copy item back, so
+            // the second try waits for it to be in the inventory again; a new
+            // request id, or the rez would answer that it had already been done.
+            for (S32 attempt = 0; attempt < 2; ++attempt)
             {
-                const S32 count = gObjectList.getNumObjects();
-                for (S32 i = 0; i < count; ++i)
+                const std::set<LLUUID> notes_before = dialoguesNow();
+                const F64 sent = LLTimer::getTotalSeconds();
+                const F64 sent_utc = LLDate::now().secondsSinceEpoch();   // a notice's own clock
+                callTool("build", args, stepRequestId(run, index, attempt ? "rez-again" : "rez"), error);
+                if (!error.empty()) return false;
+                F64 next_look = sent + 1.0;
+                bool again = false;
+                const F64 until = sent + waitFor(step, 20.0);
+                while (LLTimer::getTotalSeconds() < until)
                 {
-                    LLViewerObject* o = gObjectList.getObject(i);
-                    if (!o || o->isDead() || o->getRootEdit() != o || before.count(o->getID())) continue;
-                    if (o->isAttachment() || o->isAvatar()) continue;
-                    if ((o->getPositionGlobal() - gAgent.getPositionGlobal()).magVec() > 15.0) continue;
-                    // The flag, or the region's word (isOwnedByMe asks): a barrel
-                    // stood in front of Whisper, and her viewer never had the flag.
-                    if (!LumenAIControl::isOwnedByMe(o)) continue;
-                    run.roots_before.insert(o->getID());   // ours now, never "new" again
-                    run.rezzed[o->getID()] = name;          // ...but what a later step waits for
-                    run.rezzed_at[o->getID()] = LLTimer::getTotalSeconds();
-                    LLSD v; v["object_id"] = o->getID(); v["name"] = name;
-                    if (as.isDefined()) run.vars[trim(as.asString())] = v;
-                    return true;
-                }
-                if (LLTimer::getTotalSeconds() >= next_look)
-                {
-                    next_look = LLTimer::getTotalSeconds() + 1.0;
-                    const std::string refused = rezRefusal(notes_before, sent_utc);
-                    if (!refused.empty())
+                    const S32 count = gObjectList.getNumObjects();
+                    for (S32 i = 0; i < count; ++i)
                     {
-                        error = "the region would not rez it -- it said: " + refused;
-                        may_retry = false;
-                        return false;
+                        LLViewerObject* o = gObjectList.getObject(i);
+                        if (!o || o->isDead() || o->getRootEdit() != o || before.count(o->getID())) continue;
+                        if (o->isAttachment() || o->isAvatar()) continue;
+                        if ((o->getPositionGlobal() - gAgent.getPositionGlobal()).magVec() > 15.0) continue;
+                        // The flag, or the region's word (isOwnedByMe asks): a barrel
+                        // stood in front of Whisper, and her viewer never had the flag.
+                        if (!LumenAIControl::isOwnedByMe(o)) continue;
+                        run.roots_before.insert(o->getID());   // ours now, never "new" again
+                        run.rezzed[o->getID()] = name;          // ...but what a later step waits for
+                        run.rezzed_at[o->getID()] = LLTimer::getTotalSeconds();
+                        LLSD v; v["object_id"] = o->getID(); v["name"] = name;
+                        if (as.isDefined()) run.vars[trim(as.asString())] = v;
+                        return true;
                     }
+                    if (LLTimer::getTotalSeconds() >= next_look)
+                    {
+                        next_look = LLTimer::getTotalSeconds() + 1.0;
+                        const std::string refused = rezRefusal(notes_before, sent_utc);
+                        if (!refused.empty())
+                        {
+                            const std::string r = lower(refused);
+                            const bool not_placed = r.find("failed to place") != std::string::npos
+                                                    || r.find("rez position") != std::string::npos;
+                            LLUUID back;
+                            if (attempt == 0 && not_placed)
+                                back = itemBack(run, LLUUID::validate(item_id) ? LLUUID(item_id) : LLUUID::null,
+                                                name, sent, error);
+                            if (back.notNull())
+                            {
+                                args.erase("item");
+                                args["item_id"] = back;
+                                if (args.has("near")) args["around"] = 60.0;
+                                else args["distance"] = 3.5;   // the tool's own is 2 m
+                                LL_INFOS("AISkills") << "step " << index + 1 << ": the region could not place it ("
+                                                     << utf8str_truncate(refused, 80) << "); once more, elsewhere"
+                                                     << LL_ENDL;
+                                progress(llformat("%s: %d/%d -- Second Life could not place it there; trying once "
+                                                  "more a little further round",
+                                                  run.skill.name.c_str(), index + 1, (S32)run.skill.steps.size()));
+                                again = true;
+                                break;
+                            }
+                            if (error == "stopped") return false;
+                            error = "the region would not rez it -- it said: " + refused
+                                  + (attempt > 0 ? " -- the second time too, a little further round"
+                                     : not_placed ? " -- and it was not tried again elsewhere, because the item "
+                                                    "had not come back into the inventory"
+                                                  : std::string());
+                            may_retry = false;
+                            return false;
+                        }
+                    }
+                    if (!run.pause(0.25)) { error = "stopped"; return false; }
                 }
-                if (!run.pause(0.25)) { error = "stopped"; return false; }
+                if (!again) break;
             }
             {
                 // What was new near the user and why none was taken -- counts

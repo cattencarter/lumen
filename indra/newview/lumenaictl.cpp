@@ -5932,8 +5932,15 @@ namespace
             LLSD bnr; bnr["type"]="string";
                 bnr["description"]="rez, with item or item_id: put it beside this object (its "
                                    "object_id) on the user's side, instead of in front of the "
-                                   "user. Within 10 m of them.";
+                                   "user. Within 10 m of them. A spot already taken by something "
+                                   "just rezzed is passed over for the next free one round it.";
             build_props["near"]=bnr;
+            LLSD bar; bar["type"]="number";
+                bar["description"]="rez, with near: start this many degrees round the object from "
+                                   "the user's side (positive is anticlockwise seen from above). "
+                                   "For another try after Second Life said it could not place "
+                                   "the thing, or to put it on a particular side.";
+            build_props["around"]=bar;
             // <Lumen> task 018
             LLSD bwl; bwl["type"]="array"; bwl["items"]=num_list;
                 bwl["description"]="place: one spot on the wall in the last picture, x then y "
@@ -28318,6 +28325,8 @@ if (method == "camera")
         target.mV[VZ] = llmax(LLWorld::getInstance()->resolveLandHeightAgent(target), feet) + 0.5f;
         // <Lumen> Task 022: beside an object instead -- the bowl the herbs go
         // next to -- on the user's side of it, just clear of its edge.
+        F32 near_turned = 0.f;      // degrees round it the spot ended up, for the reply
+        bool near_passed = false;   // a taken spot was passed over on the way
         if (params.has("near") && !params["near"].asString().empty())
         {
             LLViewerObject* by = gObjectList.findObject(params["near"].asUUID());
@@ -28334,8 +28343,48 @@ if (method == "camera")
             toward.normalize();
             const F32 reach = llmax(0.25f, by_root->getScale().magVec() * 0.5f) + 0.4f;
             const F32 floor_z = target.mV[VZ];
-            target = c + toward * reach;
-            target.mV[VZ] = llmax(floor_z, c.mV[VZ]);
+            auto spotAt = [&](F32 degrees) -> LLVector3
+            {
+                const F32 a = degrees * DEG_TO_RAD;
+                const LLVector3 d(toward.mV[VX] * cosf(a) - toward.mV[VY] * sinf(a),
+                                  toward.mV[VX] * sinf(a) + toward.mV[VY] * cosf(a), 0.f);
+                LLVector3 t = c + d * reach;
+                t.mV[VZ] = llmax(floor_z, c.mV[VZ]);
+                return t;
+            };
+            // A spot already taken by something rezzed here a moment ago is
+            // passed over, round the object, for a free one. A second thing
+            // beside the same object went onto the very spot of the first: the
+            // aim landed on the first thing, and Second Life answered "Failed to
+            // place object at specified location" (Whisper's second herb beside
+            // Mixherbs, 2026-11-26). Only what this viewer rezzed counts -- a
+            // floor or the user's own furniture there is no reason to move.
+            auto taken = [&](const LLVector3& spot) -> bool
+            {
+                for (const auto& r : sRecentRez)
+                {
+                    LLViewerObject* o = gObjectList.findObject(r.id);
+                    if (!o || o->isDead() || (o = o->getRootEdit()) == by_root) continue;
+                    LLVector3 d = o->getPositionAgent() - spot;
+                    if (fabsf(d.mV[VZ]) > 3.f) continue;
+                    d.mV[VZ] = 0.f;
+                    const LLVector3 s = o->getScale();
+                    if (d.magVec() < 0.5f * sqrtf(s.mV[VX] * s.mV[VX] + s.mV[VY] * s.mV[VY]) + 0.2f) return true;
+                }
+                return false;
+            };
+            const F32 start = params.has("around") ? (F32)params["around"].asReal() : 0.f;
+            static const F32 kRound[] = { 0.f, 40.f, -40.f, 80.f, -80.f, 120.f, -120.f, 160.f, -160.f };
+            near_turned = start;
+            target = spotAt(start);
+            for (const F32 step : kRound)
+            {
+                const LLVector3 t = spotAt(start + step);
+                if (taken(t)) { near_passed = true; continue; }
+                target = t;
+                near_turned = start + step;
+                break;
+            }
             if ((target - gAgent.getPositionAgent()).magVec() > 10.f)
             {
                 LLSD e; e["code"] = -32000;
@@ -28561,6 +28610,10 @@ if (method == "camera")
                               + (copyable ? "" : " It was no-copy, so it has LEFT inventory: say "
                                                  "so. build / take puts it back there; remove "
                                                  "would send the only one to the Trash.");
+            if (params.has("near") && (near_passed || near_turned != 0.f))   // <Lumen>
+                result["near_note"] = llformat("Beside it, %.0f degrees round from the user's side", near_turned)
+                                    + (near_passed ? " -- a spot before that was taken by something just rezzed."
+                                                   : ".");
             recordAction(params.has("request_id") ? params["request_id"].asString() : "",
                          fingerprintOf("rez_object", params), "rez_object", "ok", result, LLSD());
             return result;
@@ -28828,6 +28881,10 @@ if (method == "camera")
                                     "parcel border it may be on the neighbouring parcel instead; "
                                     "say it that way.";
         }
+        if (params.has("near") && (near_passed || near_turned != 0.f))
+            result["near_note"] = llformat("Beside it, %.0f degrees round from the user's side", near_turned)
+                                + (near_passed ? " -- a spot before that was taken by something just rezzed."
+                                               : ".");
         // </Lumen>
         recordAction(params.has("request_id") ? params["request_id"].asString() : "",
                      fingerprintOf("rez_object", params), "rez_object", "ok", result, LLSD());
