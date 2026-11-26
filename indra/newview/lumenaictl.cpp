@@ -4375,8 +4375,14 @@ namespace
         // cut. Twenty "You paid L$10 to upload" and "your object was returned"
         // notices -- kept from earlier sessions, with nothing to answer --
         // filled the list and pushed the quit question off the end of it.
-        LLSD answerable = LLSD::emptyArray();
-        LLSD informational = LLSD::emptyArray();
+        // <Lumen> And within each, the newest first. The channel keeps them in
+        // the order of their ids -- random -- so with more than `limit` waiting,
+        // which a day online brings (group notices alone), a notice that came
+        // a moment ago was as likely as not to be cut. A skill's rez then never
+        // saw the region's "Can't rez object" and said only that nothing could
+        // be seen (Whisper's viewer, 2026-11-26: about a hundred notices).
+        typedef std::vector<std::pair<F64, LLSD> > dated_t;
+        dated_t answerable, informational;
         visible->forEachNotification(
             [&answerable, &informational](LLNotificationPtr n)
             {
@@ -4430,14 +4436,18 @@ namespace
                     }
                 }
                 one["choices"] = choices;
-                (choices.size() ? answerable : informational).append(one);
+                (choices.size() ? answerable : informational)
+                    .emplace_back(n->getDate().secondsSinceEpoch(), one);
             });
-        for (const LLSD* part : { &answerable, &informational })
+        for (dated_t* part : { &answerable, &informational })
         {
-            for (LLSD::array_const_iterator it = part->beginArray(); it != part->endArray(); ++it)
+            std::stable_sort(part->begin(), part->end(),
+                             [](const dated_t::value_type& a, const dated_t::value_type& b)
+                             { return a.first > b.first; });
+            for (const auto& one : *part)
             {
                 if ((size_t)out.size() >= limit) return out;
-                out.append(*it);
+                out.append(one.second);
             }
         }
         return out;

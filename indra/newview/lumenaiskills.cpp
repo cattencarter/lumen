@@ -2946,15 +2946,21 @@ namespace
      * position" -- or "". A rez it refuses used to be waited out for twenty
      * seconds and then put down to "the land may not allow it, or the region
      * is slow" (task 024).
+     * Only a notice dated from `sent_utc` on: with more notices waiting than
+     * one look lists, `before` cannot hold them all, and an old refusal coming
+     * into the list as another is dismissed would have passed for this one's.
      */
-    std::string rezRefusal(const std::set<LLUUID>& before)
+    std::string rezRefusal(const std::set<LLUUID>& before, F64 sent_utc)
     {
         std::string error;
         LLSD args; args["action"] = "read_dialogues"; args["limit"] = 50;
         const LLSD r = callTool("viewer", args, std::string(), error);
         for (LLSD::array_const_iterator it = r["dialogues"].beginArray(); it != r["dialogues"].endArray(); ++it)
         {
-            if (before.count((*it)["id"].asUUID())) continue;
+            const LLUUID id = (*it)["id"].asUUID();
+            if (before.count(id)) continue;
+            LLNotificationPtr n = LLNotifications::instance().find(id);
+            if (!n || n->getDate().secondsSinceEpoch() < sent_utc - 1.0) continue;
             const std::string text = (*it)["text"].asString();
             const std::string t = lower(text);
             const bool about = t.find("rez") != std::string::npos || t.find("create object") != std::string::npos
@@ -4491,6 +4497,7 @@ namespace
             const std::set<LLUUID> before = rootsNow();
             const std::set<LLUUID> notes_before = dialoguesNow();
             const F64 sent = LLTimer::getTotalSeconds();
+            const F64 sent_utc = LLDate::now().secondsSinceEpoch();   // a notice's own clock
             callTool("build", args, stepRequestId(run, index, "rez"), error);
             if (!error.empty()) return false;
             F64 next_look = sent + 1.0;
@@ -4522,7 +4529,7 @@ namespace
                 if (LLTimer::getTotalSeconds() >= next_look)
                 {
                     next_look = LLTimer::getTotalSeconds() + 1.0;
-                    const std::string refused = rezRefusal(notes_before);
+                    const std::string refused = rezRefusal(notes_before, sent_utc);
                     if (!refused.empty())
                     {
                         error = "the region would not rez it -- it said: " + refused;
